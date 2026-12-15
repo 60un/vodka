@@ -689,6 +689,78 @@ fn face_swap_waits_for_release_and_skips_playstation_pads() {
 }
 
 #[test]
+fn the_saved_face_swap_reaches_the_readings_the_title_gets() {
+    use std::sync::Arc;
+
+    struct Pads(Arc<AtomicU32>);
+    impl Source for Pads {
+        fn pad(&mut self, slot: usize) -> Option<(PadState, u32)> {
+            (slot < 2).then(|| {
+                // Slot 1 is a PlayStation pad, at rest until bit 31 moves the press there.
+                let held = self.0.load(Ordering::Relaxed);
+                let buttons = if (held >> 31) as usize == slot { held & !(1 << 31) } else { 0 };
+                (PadState { buttons, ..Default::default() }, slot as u32)
+            })
+        }
+        fn pad_is_playstation(&self, slot: usize) -> bool {
+            slot == 1
+        }
+        fn keys(&mut self) -> Vec<KeyState> {
+            Vec::new()
+        }
+        fn rumbler(&self) -> Rumbler {
+            Box::new(|_, _| {})
+        }
+    }
+
+    // A poll reads live settings and the host's devices: give it a process of
+    // its own, with no PlayStation HID reads and no bindings file.
+    const CHILD: &str = "LARP_TEST_FACE_SWAP";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+            .env(CHILD, "1")
+            .env("LARP_DUALSENSE", "0")
+            .env("LARP_MNK", "0")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed;"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let held = Arc::new(AtomicU32::new(0));
+    let hub = Hub::new(Box::new(Pads(held.clone())));
+    let (mut auto, mut reports, mut swap) = (AutoHid::default(), Vec::new(), FaceSwap::default());
+    let mut press = |buttons| {
+        for buttons in [0, buttons] {
+            held.store(buttons, Ordering::Relaxed);
+            hub.poll(&mut auto, &mut reports, &mut swap);
+        }
+        match &hub.state().slots[PAD].history.back().unwrap().value {
+            Value::Pad(pad) => pad.buttons,
+            Value::Keys(_) => unreachable!(),
+        }
+    };
+    const PLAYSTATION: u32 = 1 << 31;
+    for (from, to) in [(A, B), (B, A), (X, Y), (Y, X), (UP | A, UP | B)] {
+        assert_eq!(press(from), from, "off by default");
+        // As saved by an earlier run.
+        let path = std::env::temp_dir().join(format!("larp-swap-{}.ini", std::process::id()));
+        std::fs::write(&path, "[picture]\nswap_face_buttons = on\n").unwrap();
+        crate::settings::load(path.clone());
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(press(from), to);
+        assert_eq!(press(PLAYSTATION | from), from, "a PlayStation pad keeps its layout");
+        set_swap_face_buttons(false);
+    }
+}
+
+#[test]
 fn closing_menu_filters_only_continuous_closing_inputs() {
     use crate::settings::{BACK, PAD_BACK, SCRIPT_BACK, TOGGLE};
     let filter = |back, closing| {
