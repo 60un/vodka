@@ -608,7 +608,7 @@ fn menu_input(
         (PadState::default(), Vec::new())
     } else {
         // Before Frame Warp's record: it follows what the title turns by.
-        let pad = sticks::shaped(pad);
+        let pad = sticks::shaped(pad, crate::mouselook::pad_chooses);
         if !holding {
             if larp_gpu::framewarp::active() {
                 larp_gpu::framewarp::set_vehicle(!matches!(crate::vehicle::seat(), crate::vehicle::Seat::None));

@@ -3,8 +3,9 @@
 //! `left_stick_curve` and the right stick's two).
 //!
 //! Both work on how far the stick is pushed, not on each axis, so a diagonal
-//! keeps its direction. Only what the title reads is shaped: the menu over the
-//! game goes by the stick itself, so no setting here can make it hard to use.
+//! keeps its direction. Only play is shaped: the menu over the game, the title's
+//! own menus, map and pause, and the weapon wheel go by the stick itself, so no
+//! setting here can keep a full push under what moves a selection.
 //! The keyboard's and mouse's stand-in sticks come later and are not shaped.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
@@ -79,12 +80,16 @@ pub(crate) fn set_quadratic(stick: Stick, on: bool) {
     setting(stick).quadratic.store(on, Relaxed);
 }
 
-/// The pad with both sticks as the player set them.
-pub(super) fn shaped(pad: PadState) -> PadState {
-    with(pad, LEFT.response(), RIGHT.response())
+/// The pad with both sticks as the player set them, or as it comes while they
+/// pick something (`choosing`, asked only when a setting would change the pad).
+pub(super) fn shaped(pad: PadState, choosing: impl FnOnce() -> bool) -> PadState {
+    with(pad, LEFT.response(), RIGHT.response(), choosing)
 }
 
-fn with(mut pad: PadState, left: Response, right: Response) -> PadState {
+fn with(mut pad: PadState, left: Response, right: Response, choosing: impl FnOnce() -> bool) -> PadState {
+    if (left, right) == (Response::PLAIN, Response::PLAIN) || choosing() {
+        return pad;
+    }
     (pad.left_x, pad.left_y) = left.shape(pad.left_x, pad.left_y);
     (pad.right_x, pad.right_y) = right.shape(pad.right_x, pad.right_y);
     pad
@@ -175,7 +180,73 @@ mod tests {
         let pad = PadState {
             buttons: 0x1234, left_trigger: 0.3, right_trigger: 0.6, left_x: 0.5, left_y: 0.0, right_x: 0.0, right_y: 0.5,
         };
-        assert_eq!(with(pad, Response::PLAIN, QUADRATIC), PadState { right_y: 0.25, ..pad });
-        assert_eq!(with(pad, strong(0.5), Response::PLAIN), PadState { left_x: 0.25, ..pad });
+        assert_eq!(with(pad, Response::PLAIN, QUADRATIC, || false), PadState { right_y: 0.25, ..pad });
+        assert_eq!(with(pad, strong(0.5), Response::PLAIN, || false), PadState { left_x: 0.25, ..pad });
+    }
+
+    #[test]
+    fn the_titles_menus_get_the_stick_as_it_comes() {
+        let pad = PadState { left_y: 1.0, right_x: 0.5, ..Default::default() };
+        assert_eq!(with(pad, strong(0.25), QUADRATIC, || true), pad);
+        assert_eq!(with(pad, strong(0.25), QUADRATIC, || false), PadState { left_y: 0.25, right_x: 0.25, ..pad });
+        // Nothing is looked up for players who leave the defaults.
+        with(pad, Response::PLAIN, Response::PLAIN, || unreachable!());
+    }
+
+    #[test]
+    fn the_saved_response_reaches_the_readings_the_title_gets() {
+        use super::super::{AutoHid, Hub, KeyState, PAD, Rumbler, Source, Value};
+
+        struct Pushed;
+        const PUSHED: PadState = PadState {
+            buttons: 0, left_trigger: 0.0, right_trigger: 0.0, left_x: 1.0, left_y: 0.0, right_x: 0.0, right_y: -0.5,
+        };
+        impl Source for Pushed {
+            fn pad(&mut self, slot: usize) -> Option<(PadState, u32)> {
+                (slot == 0).then_some((PUSHED, 0))
+            }
+            fn keys(&mut self) -> Vec<KeyState> {
+                Vec::new()
+            }
+            fn rumbler(&self) -> Rumbler {
+                Box::new(|_, _| {})
+            }
+        }
+
+        // A poll reads live settings and the host's devices: give it a process of
+        // its own, with no PlayStation HID reads and no bindings file.
+        const CHILD: &str = "LARP_TEST_STICK_RESPONSE";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .env("LARP_DUALSENSE", "0")
+                .env("LARP_MNK", "0")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let hub = Hub::new(Box::new(Pushed));
+        let (mut auto, mut reports) = (AutoHid::default(), Vec::new());
+        let mut read = || {
+            hub.poll(&mut auto, &mut reports);
+            match &hub.state().slots[PAD].history.back().unwrap().value {
+                Value::Pad(pad) => *pad,
+                Value::Keys(_) => unreachable!(),
+            }
+        };
+        assert_eq!(read(), PUSHED, "the defaults change nothing");
+        let path = std::env::temp_dir().join(format!("larp-sticks-{}.ini", std::process::id()));
+        std::fs::write(&path, "[picture]\nleft_stick_sensitivity = 25%\nright_stick_curve = quadratic\n").unwrap();
+        crate::settings::load(path.clone());
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(read(), PadState { left_x: 0.25, right_y: -0.25, ..PUSHED });
     }
 }
