@@ -609,7 +609,7 @@ pub(crate) struct Stage {
     /// a pipeline that used a shader replacement (`Shader::unreplaced_translated`).
     pub(crate) fallback: bool,
     /// Whether it runs its translation with nothing promoted and no
-    /// replacement (`Shader::unpromoted_translated`) for the NVIDIA sun-tile
+    /// replacement (`Shader::unpromoted_translated`) for the sun-tile
     /// guard or a pipeline layout fallback.
     pub(crate) lean: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
@@ -909,24 +909,25 @@ pub(crate) struct HostPipeline {
 }
 
 /// The sun-tile depth pass and classifier can misclassify whole 16x16 tiles
-/// with promoted bindings on NVIDIA Ada. Select the unpromoted translation
-/// before building both the binding plan and the PSO. Shader hashes are
-/// stored as lowercase BLAKE3 prefixes by `shared_shader`.
-fn nvidia_lean_compute_guard(shaders: &[Arc<Shader>], host_nvidia: bool) -> bool {
+/// with promoted bindings across GPU vendors (#2206, #2436, #2516). Select
+/// the unpromoted translation before building both the binding plan and the
+/// PSO. Shader hashes are stored as lowercase BLAKE3 prefixes by
+/// `shared_shader`.
+fn sun_tile_lean_compute_guard(shaders: &[Arc<Shader>]) -> bool {
     const SUN_TILE_HASHES: [&str; 2] = ["2f03a2df10503cef", "9991e29feaa26e3e"];
-    host_nvidia && matches!(shaders, [cs] if cs.stage == "compute" && SUN_TILE_HASHES.contains(&cs.hash.as_str()))
+    matches!(shaders, [cs] if cs.stage == "compute" && SUN_TILE_HASHES.contains(&cs.hash.as_str()))
 }
 
 /// `LARP_LEAN_SHADERS`: more programs that run their unpromoted translation,
 /// as a comma list of shader hashes (the 16 hex digits the log prints, any
-/// stage, any GPU), and `off` among them to drop the built-in NVIDIA
+/// stage, any GPU), and `off` among them to drop the built-in
 /// sun-tile guard. A program the list names is translated again in memory
 /// on its first pipeline; nothing on disk is rebuilt. This lets a user who
 /// still sees blocks with promoted bindings work around one program and
 /// report its hash, and lets a guarded program be checked without it.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct LeanShaders {
-    /// `off` was given: [`nvidia_lean_compute_guard`] no longer applies.
+    /// `off` was given: [`sun_tile_lean_compute_guard`] no longer applies.
     builtin_off: bool,
     /// Lowercase hashes, as `shared_shader` stores them.
     hashes: Vec<String>,
@@ -968,8 +969,8 @@ impl LeanShaders {
 
     /// Whether `shaders` run their unpromoted translation: the built-in
     /// guard unless `off`, or any stage the list names.
-    fn applies(&self, shaders: &[Arc<Shader>], host_nvidia: bool) -> bool {
-        (!self.builtin_off && nvidia_lean_compute_guard(shaders, host_nvidia))
+    fn applies(&self, shaders: &[Arc<Shader>]) -> bool {
+        (!self.builtin_off && sun_tile_lean_compute_guard(shaders))
             || shaders.iter().any(|s| self.hashes.iter().any(|h| *h == s.hash))
     }
 }
@@ -996,7 +997,7 @@ impl HostPipeline {
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
-        let lean = LeanShaders::get().applies(shaders, larp_shader::emit::host_nvidia());
+        let lean = LeanShaders::get().applies(shaders);
         if lean {
             // Once per program set, a few at most: each guarded or listed
             // program shows up once.
@@ -2400,23 +2401,20 @@ mod tests {
     }
 
     #[test]
-    fn sun_tile_compute_guard_only_applies_on_nvidia() {
+    fn sun_tile_compute_guard_applies_across_vendors() {
         for hash in ["2f03a2df10503cef", "9991e29feaa26e3e"] {
             let shaders = [guard_shader("compute", hash)];
-            assert!(nvidia_lean_compute_guard(&shaders, true));
-            assert!(!nvidia_lean_compute_guard(&shaders, false));
+            assert!(sun_tile_lean_compute_guard(&shaders));
         }
     }
 
     #[test]
     fn sun_tile_compute_guard_excludes_other_pipelines() {
-        for nvidia in [false, true] {
-            let other = [guard_shader("compute", "2f03a2df10503cee")];
-            assert!(!nvidia_lean_compute_guard(&other, nvidia));
-            for stage in ["vertex", "pixel", "mesh"] {
-                for hash in ["2f03a2df10503cef", "9991e29feaa26e3e"] {
-                    assert!(!nvidia_lean_compute_guard(&[guard_shader(stage, hash)], nvidia));
-                }
+        let other = [guard_shader("compute", "2f03a2df10503cee")];
+        assert!(!sun_tile_lean_compute_guard(&other));
+        for stage in ["vertex", "pixel", "mesh"] {
+            for hash in ["2f03a2df10503cef", "9991e29feaa26e3e"] {
+                assert!(!sun_tile_lean_compute_guard(&[guard_shader(stage, hash)]));
             }
         }
     }
@@ -2435,15 +2433,15 @@ mod tests {
         let sun = [guard_shader("compute", "2f03a2df10503cef")];
         let listed = [guard_shader("vertex", "0123456789abcdef"), guard_shader("pixel", "fedcba9876543210")];
         let none = LeanShaders::default();
-        assert!(none.applies(&sun, true));
-        assert!(!none.applies(&listed, true));
+        assert!(none.applies(&sun));
+        assert!(!none.applies(&listed));
         let list = LeanShaders::parse("fedcba9876543210");
-        assert!(list.applies(&sun, true));
-        assert!(list.applies(&listed, false));
+        assert!(list.applies(&sun));
+        assert!(list.applies(&listed));
         let off = LeanShaders::parse("off");
-        assert!(!off.applies(&sun, true));
+        assert!(!off.applies(&sun));
         let off_and_list = LeanShaders::parse("off,2f03a2df10503cef");
-        assert!(off_and_list.applies(&sun, false));
+        assert!(off_and_list.applies(&sun));
     }
 
     #[test]
@@ -2623,7 +2621,23 @@ mod tests {
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             },
         ];
-        let flags = root_flags(false, true, true, false, true);
+        let mut flags = root_flags(false, true, true, false, true);
+        // The test executable uses the system serializer. Older Windows 10
+        // versions support mesh visibility but reject SM 6.6 heap indexing.
+        // Probe those two flags alone so an invalid mesh layout still fails.
+        let heap_flags = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+            | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+        let probe = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 { Flags: heap_flags, ..Default::default() },
+            },
+        };
+        // SAFETY: the empty signature has no parameter or sampler pointers to follow.
+        if let Err(e) = unsafe { D3D12SerializeVersionedRootSignature(&probe, &mut None, None) } {
+            assert_eq!(e.code(), windows::Win32::Foundation::E_INVALIDARG);
+            flags &= !heap_flags;
+        }
         let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
             Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
             Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
